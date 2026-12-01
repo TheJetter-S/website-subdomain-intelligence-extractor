@@ -20,14 +20,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     });
   } catch {
     throw new Error(
-      'Cannot reach Backend API (http://127.0.0.1:8000). Make sure uvicorn is running.'
+      'Cannot reach the Backend API service. Ensure the backend is running.'
     );
   }
   if (!res.ok) {
     const text = await res.text();
     if (res.status >= 500 && !text.trim()) {
       throw new Error(
-        'Backend API unreachable on http://127.0.0.1:8000. Start it with: .\\.venv\\Scripts\\python -m uvicorn app.main:app --host 127.0.0.1 --port 8000'
+        'Backend API service is unreachable or returned an empty 500 error.'
       );
     }
     throw new Error(text || `HTTP ${res.status}`);

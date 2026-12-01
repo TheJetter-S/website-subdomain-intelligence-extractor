@@ -507,11 +507,9 @@ export default function App() {
         </div>
         {backendOffline && (
           <div className="border-t border-amber-500/30 bg-amber-500/10 px-5 py-2 text-xs text-amber-600 dark:text-amber-300">
-            Backend API is not connected on <code className="font-mono">127.0.0.1:8000</code>. Start it in{' '}
-            <code className="font-mono">backend\</code> with:{' '}
-            <code className="font-mono">
-              .\.venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-            </code>
+            Backend API service is currently unreachable at <code className="font-mono">/api</code>.
+            For local standalone dev, start uvicorn in <code className="font-mono">backend\</code>{' '}
+            or run <code className="font-mono">vercel dev</code> from the repo root.
           </div>
         )}
         {errorBanner && (
