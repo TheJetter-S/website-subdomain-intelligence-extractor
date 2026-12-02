@@ -21,7 +21,7 @@ from reportlab.platypus import (
 )
 from sqlalchemy.orm import Session
 
-from app.models import Page, Scan, Subdomain
+from app.models import HtmlElement, Page, Scan, Subdomain
 from app.services.scan_manager import compute_scan_stats
 
 XML_INVALID_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -88,15 +88,41 @@ def query_export_dataset(
     return scan, subdomains, pages
 
 
+def query_export_elements(
+    db: Session,
+    scan_id: str,
+    pages: List[Page],
+    tag_names: Optional[List[str]] = None,
+) -> dict[int, List[HtmlElement]]:
+    if not pages:
+        return {}
+    page_ids = [p.id for p in pages]
+    q = db.query(HtmlElement).filter(
+        HtmlElement.scan_id == scan_id,
+        HtmlElement.page_id.in_(page_ids),
+    )
+    if tag_names:
+        norm_tags = [t.strip().lower() for t in tag_names if t.strip()]
+        if norm_tags:
+            q = q.filter(HtmlElement.tag_name.in_(norm_tags))
+    rows = q.order_by(HtmlElement.page_id.asc(), HtmlElement.element_order.asc()).all()
+    grouped: dict[int, List[HtmlElement]] = {}
+    for el in rows:
+        grouped.setdefault(el.page_id, []).append(el)
+    return grouped
+
+
 def generate_pdf_report(
     db: Session,
     scan_id: str,
     output_path: Path,
     subdomain_ids: Optional[List[int]] = None,
     page_ids: Optional[List[int]] = None,
+    tag_names: Optional[List[str]] = None,
 ) -> Path:
     scan, subdomains, pages = query_export_dataset(db, scan_id, subdomain_ids, page_ids)
     stats = compute_scan_stats(db, scan_id)
+    elements_by_page = query_export_elements(db, scan_id, pages, tag_names=tag_names)
 
     font_regular, font_bold = _register_fonts()
     styles = getSampleStyleSheet()
@@ -235,12 +261,14 @@ def generate_pdf_report(
 
     total_export_words = sum(p.word_count for p in pages)
     total_export_chars = sum(p.char_count for p in pages)
+    total_export_elements = sum(len(elements_by_page.get(p.id, [])) for p in pages)
 
     cover_summary = [
         [Paragraph("Metric", style_tbl_hdr), Paragraph("Value", style_tbl_hdr)],
         [Paragraph("Subdomains Included in Report", style_tbl_cell), Paragraph(str(len(subdomains)), style_tbl_cell)],
         [Paragraph("Accessible Subdomains", style_tbl_cell), Paragraph(str(sum(1 for s in subdomains if s.status == "accessible")), style_tbl_cell)],
         [Paragraph("Total Crawled Pages Included", style_tbl_cell), Paragraph(str(len(pages)), style_tbl_cell)],
+        [Paragraph("HTML Elements Included", style_tbl_cell), Paragraph(f"{total_export_elements:,}", style_tbl_cell)],
         [Paragraph("Total Extracted Words (Included Pages)", style_tbl_cell), Paragraph(f"{total_export_words:,}", style_tbl_cell)],
         [Paragraph("Total Extracted Characters (Included Pages)", style_tbl_cell), Paragraph(f"{total_export_chars:,}", style_tbl_cell)],
         [Paragraph("Overall Scan Completion", style_tbl_cell), Paragraph(f"{stats.completion_percentage}%", style_tbl_cell)],
@@ -381,24 +409,50 @@ def generate_pdf_report(
 
             story.append(Spacer(1, 2 * mm))
             sc = p.structured_content or {}
-            ordered_blocks = sc.get("ordered_blocks") or []
-
-            if ordered_blocks:
-                for block in ordered_blocks:
-                    b_type = str(block.get("type", "p")).lower()
-                    b_text = block.get("text") or ""
-                    if not b_text.strip():
+            page_elements = elements_by_page.get(p.id, [])
+            if tag_names and page_elements:
+                for el in page_elements:
+                    if not (el.text_content or "").strip():
                         continue
-                    prefix = f"[{b_type.upper()}] " if b_type.startswith("h") else ""
-                    # Split huge blocks only by newline to keep Paragraph layout safe while preserving 100% of text
-                    for line in b_text.splitlines():
-                        if line.strip():
-                            story.append(Paragraph(f"{_safe_xml(prefix)}{_safe_xml(line)}", style_body))
-                            prefix = ""
-            elif p.raw_text:
-                for para in p.raw_text.splitlines():
-                    if para.strip():
-                        story.append(Paragraph(_safe_xml(para), style_body))
+                    story.append(
+                        Paragraph(
+                            f"<b>[{_safe_xml(el.tag_name.upper())}]</b> ({_safe_xml(el.visibility_status)}) {_safe_xml(el.text_content)}",
+                            style_body,
+                        )
+                    )
+            else:
+                ordered_blocks = sc.get("ordered_blocks") or []
+
+                if ordered_blocks:
+                    for block in ordered_blocks:
+                        b_type = str(block.get("type", "p")).lower()
+                        b_text = block.get("text") or ""
+                        if not b_text.strip():
+                            continue
+                        prefix = f"[{b_type.upper()}] "
+                        for line in b_text.splitlines():
+                            if line.strip():
+                                story.append(Paragraph(f"{_safe_xml(prefix)}{_safe_xml(line)}", style_body))
+                                prefix = ""
+                elif p.raw_text:
+                    for para in p.raw_text.splitlines():
+                        if para.strip():
+                            story.append(Paragraph(_safe_xml(para), style_body))
+
+                # Include tag-level summary counts for this page
+                if page_elements:
+                    tag_tally: dict[str, int] = {}
+                    for el in page_elements:
+                        tag_tally[el.tag_name] = tag_tally.get(el.tag_name, 0) + 1
+                    top_tags_str = ", ".join(
+                        f"<{k}>: {v}" for k, v in sorted(tag_tally.items(), key=lambda x: -x[1])[:12]
+                    )
+                    story.append(
+                        Paragraph(
+                            f"<b>HTML Tag Distribution ({len(page_elements)} elements):</b> {_safe_xml(top_tags_str)}",
+                            style_meta,
+                        )
+                    )
 
             # Navigation & Footer extras if present
             nav_items = sc.get("nav_items") or []

@@ -17,6 +17,12 @@ class ScanConfig(BaseModel):
     enable_search_discovery: bool = True
     enable_api_sources: bool = True
     enable_cli_tools: bool = True
+    capture_snapshots: bool = True
+    snapshot_viewports: List[str] = Field(default_factory=lambda: ["desktop"])
+    snapshot_image_format: str = Field(default="png")
+    snapshot_quality: int = Field(default=92, ge=10, le=100)
+    snapshot_optimize_png: bool = True
+    snapshot_concurrency: int = Field(default=2, ge=1, le=8)
 
 
 class ScanCreateRequest(BaseModel):
@@ -49,6 +55,12 @@ class ScanStats(BaseModel):
     total_words_extracted: int = 0
     total_chars_extracted: int = 0
     total_links_extracted: int = 0
+    total_html_elements: int = 0
+    total_hidden_elements: int = 0
+    total_visible_elements: int = 0
+    total_snapshots_captured: int = 0
+    total_snapshots_failed: int = 0
+    total_snapshots_pending: int = 0
     completion_percentage: float = 0.0
 
 
@@ -66,6 +78,10 @@ class ScanOut(BaseModel):
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
     updated_at: datetime
+    snapshot_status: str = "idle"
+    snapshot_current_url: Optional[str] = None
+    snapshot_current_viewport: Optional[str] = None
+    last_snapshot_at: Optional[datetime] = None
     stats: ScanStats
 
     model_config = {"from_attributes": True}
@@ -112,6 +128,8 @@ class PageSummaryOut(BaseModel):
     title: Optional[str] = None
     word_count: int
     char_count: int
+    html_elements_count: int = 0
+    hidden_elements_count: int = 0
     internal_links_count: int
     external_links_count: int
     depth: int
@@ -132,6 +150,8 @@ class PageDetailOut(PageSummaryOut):
     structured_content: Dict[str, Any]
     raw_text: str
     raw_text_with_chrome: str
+    raw_html_snapshot: str = ""
+    iframe_contents: List[Dict[str, Any]] = Field(default_factory=list)
     internal_links: List[str]
     external_links: List[str]
     image_urls: List[Dict[str, Any]]
@@ -144,6 +164,74 @@ class PaginatedPagesOut(BaseModel):
     page: int
     page_size: int
     total_pages: int
+
+
+class HtmlElementOut(BaseModel):
+    id: int
+    scan_id: str
+    page_id: int
+    subdomain_id: int
+    page_url: str = ""
+    page_title: Optional[str] = None
+    subdomain_hostname: str = ""
+    tag_name: str
+    text_content: str
+    raw_html: str
+    attributes_json: Dict[str, Any]
+    html_id: Optional[str] = None
+    css_classes: List[str]
+    parent_tag: Optional[str] = None
+    parent_element_order: Optional[int] = None
+    parent_hierarchy: List[Dict[str, Any]]
+    children_info: List[Dict[str, Any]]
+    xpath: str
+    dom_depth: int
+    element_order: int
+    visibility_status: str
+    extracted_at: datetime
+
+
+class PaginatedElementsOut(BaseModel):
+    items: List[HtmlElementOut]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class TagCountOut(BaseModel):
+    tag: str
+    count: int
+
+
+class HtmlIntelligenceOut(BaseModel):
+    scan_id: str
+    total_elements: int
+    total_paragraphs: int
+    total_headings: int
+    total_links: int
+    total_divs: int
+    total_spans: int
+    total_buttons: int
+    total_images: int
+    total_tables: int
+    total_visible_words: int
+    total_hidden_elements: int
+    total_visible_elements: int
+    total_metadata_elements: int
+    total_structured_data_elements: int
+    total_iframe_elements: int
+    total_pages_processed: int
+    tag_distribution: List[TagCountOut]
+
+
+class GlobalSearchOut(BaseModel):
+    query: str
+    total_matches: int
+    page: int
+    page_size: int
+    total_pages: int
+    items: List[HtmlElementOut]
 
 
 class ScanLogOut(BaseModel):
@@ -162,6 +250,7 @@ class ExportPreviewOut(BaseModel):
     subdomains_count: int
     accessible_subdomains_count: int
     pages_count: int
+    elements_count: int = 0
     total_words: int
     total_chars: int
 
@@ -172,3 +261,110 @@ class IntegrationStatusOut(BaseModel):
     amass_available: bool
     subfinder_available: bool
     playwright_available: bool
+    auth_required: bool = False
+    ssrf_protection_enabled: bool = True
+    snapshot_storage_backend: str = "local"
+
+
+class SnapshotStartRequest(BaseModel):
+    viewports: List[str] = Field(default_factory=lambda: ["desktop"])
+    image_format: str = Field(default="png")
+    quality: int = Field(default=92, ge=10, le=100)
+    optimize_png: bool = True
+    concurrency: int = Field(default=2, ge=1, le=8)
+    timeout_seconds: int = Field(default=25, ge=5, le=90)
+    subdomain_ids: Optional[List[int]] = None
+    page_ids: Optional[List[int]] = None
+    force_recapture: bool = False
+
+
+class PageSnapshotOut(BaseModel):
+    id: int
+    scan_id: str
+    subdomain_id: int
+    subdomain_hostname: str = ""
+    page_id: int
+    page_title: Optional[str] = None
+    page_url: str
+    normalized_url: str
+    viewport_name: str
+    viewport_width: int
+    viewport_height: int
+    full_page_width: Optional[int] = None
+    full_page_height: Optional[int] = None
+    image_format: str
+    status: str
+    storage_backend: str
+    storage_key: str
+    file_size_bytes: int
+    content_hash: Optional[str] = None
+    http_status_code: Optional[int] = None
+    error_message: Optional[str] = None
+    retry_count: int = 0
+    captured_at: Optional[datetime] = None
+    image_url: str = ""
+
+
+class PaginatedSnapshotsOut(BaseModel):
+    items: List[PageSnapshotOut]
+    total: int
+    page: int
+    page_size: int
+    total_pages: int
+
+
+class SubdomainSnapshotBreakdownOut(BaseModel):
+    subdomain_id: int
+    hostname: str
+    status: str
+    pages_discovered: int
+    pages_captured: int
+    screenshots_captured: int
+    failed_snapshots: int
+    pending_snapshots: int
+    storage_bytes: int
+
+
+class SnapshotStatsOut(BaseModel):
+    scan_id: str
+    snapshot_status: str
+    current_url: Optional[str] = None
+    current_viewport: Optional[str] = None
+    total_subdomains: int
+    accessible_subdomains: int
+    total_discovered_pages: int
+    pages_captured: int
+    failed_snapshots: int
+    pending_snapshots: int
+    total_screenshots: int
+    capture_progress_percentage: float
+    total_storage_bytes: int
+    last_snapshot_at: Optional[datetime] = None
+    subdomain_breakdown: List[SubdomainSnapshotBreakdownOut]
+
+
+class SnapshotCompareItemOut(BaseModel):
+    normalized_url: str
+    page_url: str
+    page_title: Optional[str] = None
+    subdomain_hostname: str
+    viewport_name: str
+    left_snapshot_id: int
+    right_snapshot_id: int
+    left_captured_at: Optional[datetime] = None
+    right_captured_at: Optional[datetime] = None
+    left_dimensions: str
+    right_dimensions: str
+    diff_percentage: float
+    size_changed: bool
+    left_image_url: str
+    right_image_url: str
+    diff_image_url: str
+
+
+class SnapshotCompareOut(BaseModel):
+    left_scan_id: str
+    right_scan_id: str
+    viewport_name: str
+    total_compared: int
+    items: List[SnapshotCompareItemOut]

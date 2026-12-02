@@ -6,6 +6,7 @@ import dns.asyncresolver
 import dns.resolver
 import httpx
 from app.config import get_settings
+from app.utils.security import async_validate_url_safety, is_private_or_restricted_ip
 from app.utils.url_utils import is_ip_address
 
 
@@ -115,6 +116,14 @@ class SubdomainValidationEngine:
             result.error_message = "DNS resolution failed (NXDOMAIN or no A/AAAA/CNAME records)"
             return result
 
+        # SSRF / Private IP protection on resolved IPs unless explicitly allowed
+        if not self.settings.allow_private_network_scans:
+            blocked_ips = [ip for ip in result.ip_addresses if is_private_or_restricted_ip(ip)]
+            if blocked_ips:
+                result.status = "inaccessible"
+                result.error_message = f"Blocked by SSRF policy (private/restricted IP: {', '.join(blocked_ips)})"
+                return result
+
         # 2. HTTP / HTTPS Availability Probing
         headers = {
             "User-Agent": (
@@ -208,13 +217,20 @@ class SubdomainValidationEngine:
         current_url = start_url
         try:
             for _ in range(max_redirects):
+                safe_ok, safe_err, _ = await async_validate_url_safety(current_url)
+                if not safe_ok:
+                    return chain, None, None, safe_err
                 resp = await client.get(current_url)
                 chain.append({"url": str(resp.url), "status_code": resp.status_code})
                 if resp.status_code in (301, 302, 303, 307, 308):
                     location = resp.headers.get("location")
                     if not location:
                         return chain, str(resp.url), resp.status_code, None
-                    current_url = str(resp.url.join(location))
+                    next_url = str(resp.url.join(location))
+                    next_ok, next_err, _ = await async_validate_url_safety(next_url)
+                    if not next_ok:
+                        return chain, None, None, next_err
+                    current_url = next_url
                     continue
                 return chain, str(resp.url), resp.status_code, None
             return chain, current_url, chain[-1]["status_code"] if chain else None, None

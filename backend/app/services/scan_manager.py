@@ -15,8 +15,9 @@ from app.crawler.robots_sitemap import discover_sitemap_urls, fetch_robots_txt
 from app.database import session_scope
 from app.discovery.engine import SubdomainDiscoveryEngine
 from app.extractor.engine import ContentExtractionEngine
-from app.models import Page, Scan, ScanLog, Subdomain
+from app.models import HtmlElement, Page, PageSnapshot, Scan, ScanLog, Subdomain
 from app.schemas import ScanConfig, ScanStats
+from app.services.snapshot_manager import snapshot_manager
 from app.utils.url_utils import (
     belongs_to_root_domain,
     is_non_html_asset,
@@ -42,7 +43,7 @@ class ScanManager:
 
     def __init__(self) -> None:
         self._controls: Dict[str, ScanControlState] = {}
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     def _get_control(self, scan_id: str) -> ScanControlState:
         with self._lock:
@@ -78,6 +79,31 @@ class ScanManager:
         t = threading.Thread(target=runner, name=f"scan-{scan_id[:8]}", daemon=True)
         ctrl.thread = t
         t.start()
+
+    def reconcile_interrupted_scans(self) -> int:
+        """Mark scans left active across a server restart as paused so they can be resumed."""
+        with session_scope() as db:
+            interrupted = (
+                db.query(Scan)
+                .filter(Scan.status.in_(["queued", "discovering", "validating", "crawling"]))
+                .all()
+            )
+            for scan in interrupted:
+                db.query(Page).filter(
+                    Page.scan_id == scan.id,
+                    Page.status == "crawling",
+                ).update({"status": "pending"}, synchronize_session=False)
+                scan.status = "paused"
+                scan.current_phase = "paused"
+                scan.current_page_url = None
+                self._add_log(
+                    db,
+                    scan.id,
+                    "WARNING",
+                    "control",
+                    "Scan paused after server restart; click Resume to continue.",
+                )
+            return len(interrupted)
 
     def create_and_start_scan(self, target_url: str, config: ScanConfig) -> str:
         norm_target, _, _, root_domain = parse_target_url(target_url)
@@ -288,7 +314,9 @@ class ScanManager:
 
             # Phase 3: Crawling & Content Extraction (plus validating any newly link-discovered subdomains)
             for _pass in range(2):
-                await self._crawl_accessible_subdomains(scan_id, cfg, seed_url=target_url)
+                await self._crawl_accessible_subdomains(
+                    scan_id, cfg, seed_url=target_url, mark_completed=False
+                )
                 if self._finalize_if_paused_or_stopped(scan_id):
                     return
                 with session_scope() as db:
@@ -309,6 +337,51 @@ class ScanManager:
                 )
                 if self._finalize_if_paused_or_stopped(scan_id):
                     return
+
+            # Phase 4: Visual Snapshot Capture (if enabled)
+            if cfg.capture_snapshots:
+                with session_scope() as db:
+                    scan = db.get(Scan, scan_id)
+                    if scan:
+                        scan.current_phase = "capturing_snapshots"
+                        scan.current_subdomain = None
+                        scan.current_page_url = None
+                    queued_snaps = snapshot_manager.enqueue_snapshots(
+                        db=db,
+                        scan_id=scan_id,
+                        viewports=cfg.snapshot_viewports,
+                        image_format=cfg.snapshot_image_format,
+                        quality=cfg.snapshot_quality,
+                    )
+                    if queued_snaps > 0:
+                        self._add_log(
+                            db,
+                            scan_id,
+                            "INFO",
+                            "snapshots",
+                            f"Capturing {queued_snaps} full-page snapshot(s) across {', '.join(cfg.snapshot_viewports)}",
+                        )
+                await snapshot_manager.capture_pending_snapshots(
+                    scan_id=scan_id,
+                    image_format=cfg.snapshot_image_format,
+                    quality=cfg.snapshot_quality,
+                    optimize_png=cfg.snapshot_optimize_png,
+                    concurrency=cfg.snapshot_concurrency,
+                    timeout_seconds=max(cfg.timeout_seconds, 20),
+                    external_abort_fn=lambda: self._should_abort(scan_id),
+                )
+                if self._finalize_if_paused_or_stopped(scan_id):
+                    return
+
+            with session_scope() as db:
+                scan = db.get(Scan, scan_id)
+                if scan:
+                    scan.status = "completed"
+                    scan.current_phase = "completed"
+                    scan.current_subdomain = None
+                    scan.current_page_url = None
+                    scan.completed_at = _utcnow()
+                self._add_log(db, scan_id, "INFO", "complete", "Scan completed successfully")
         except Exception as exc:
             with session_scope() as db:
                 scan = db.get(Scan, scan_id)
@@ -467,6 +540,7 @@ class ScanManager:
         seed_url: str,
         only_subdomain_ids: Optional[List[int]] = None,
         seed_new_subdomains: bool = True,
+        mark_completed: bool = True,
     ) -> None:
         settings = get_settings()
         user_agent = settings.default_user_agent
@@ -659,6 +733,7 @@ class ScanManager:
                                     self._add_log(db, scan_id, "WARNING", "crawl", f"Failed {page_url}: {p.error_message}")
                                 else:
                                     ext = outcome.extracted
+                                    now_ts = _utcnow()
                                     p.status = "crawled"
                                     p.http_status_code = outcome.http_status_code
                                     p.final_url = outcome.final_url
@@ -675,15 +750,51 @@ class ScanManager:
                                     p.structured_content = ext.structured_content
                                     p.raw_text = ext.raw_text
                                     p.raw_text_with_chrome = ext.raw_text_with_chrome
+                                    p.raw_html_snapshot = ext.raw_html_snapshot
+                                    p.iframe_contents = ext.iframe_contents
                                     p.internal_links = ext.internal_links
                                     p.external_links = ext.external_links
                                     p.image_urls = ext.image_urls
                                     p.document_links = ext.document_links
                                     p.word_count = ext.word_count
                                     p.char_count = ext.char_count
+                                    p.html_elements_count = len(ext.html_elements)
+                                    p.hidden_elements_count = ext.hidden_elements_count
                                     p.internal_links_count = len(ext.internal_links)
                                     p.external_links_count = len(ext.external_links)
-                                    p.extracted_at = _utcnow()
+                                    p.extracted_at = now_ts
+
+                                    # Replace any prior HtmlElement rows for this page to prevent duplicates on retry/rescan
+                                    db.query(HtmlElement).filter(HtmlElement.page_id == p.id).delete(
+                                        synchronize_session=False
+                                    )
+                                    db.flush()
+                                    if ext.html_elements:
+                                        el_rows = [
+                                            HtmlElement(
+                                                scan_id=scan_id,
+                                                page_id=p.id,
+                                                subdomain_id=sub_id,
+                                                tag_name=el.tag_name,
+                                                text_content=el.text_content,
+                                                raw_html=el.raw_html,
+                                                attributes_json=el.attributes_json,
+                                                html_id=el.html_id,
+                                                css_classes=el.css_classes,
+                                                css_classes_text=el.css_classes_text,
+                                                parent_tag=el.parent_tag,
+                                                parent_element_order=el.parent_element_order,
+                                                parent_hierarchy=el.parent_hierarchy,
+                                                children_info=el.children_info,
+                                                xpath=el.xpath,
+                                                dom_depth=el.dom_depth,
+                                                element_order=el.element_order,
+                                                visibility_status=el.visibility_status,
+                                                extracted_at=now_ts,
+                                            )
+                                            for el in ext.html_elements
+                                        ]
+                                        db.bulk_save_objects(el_rows)
 
                                     # Enqueue newly discovered internal links if within depth
                                     if depth < cfg.max_depth:
@@ -741,15 +852,16 @@ class ScanManager:
             if self._finalize_if_paused_or_stopped(scan_id):
                 return
 
-            with session_scope() as db:
-                scan = db.get(Scan, scan_id)
-                if scan:
-                    scan.status = "completed"
-                    scan.current_phase = "completed"
-                    scan.current_subdomain = None
-                    scan.current_page_url = None
-                    scan.completed_at = _utcnow()
-                self._add_log(db, scan_id, "INFO", "complete", "Scan completed successfully")
+            if mark_completed:
+                with session_scope() as db:
+                    scan = db.get(Scan, scan_id)
+                    if scan:
+                        scan.status = "completed"
+                        scan.current_phase = "completed"
+                        scan.current_subdomain = None
+                        scan.current_page_url = None
+                        scan.completed_at = _utcnow()
+                    self._add_log(db, scan_id, "INFO", "complete", "Scan completed successfully")
         finally:
             if renderer is not None:
                 await renderer.close()
@@ -858,6 +970,23 @@ def compute_scan_stats(db: Session, scan_id: str) -> ScanStats:
     done_pages = crawled + failed + skipped
     pct = round((done_pages / total_discovered) * 100.0, 1) if total_discovered > 0 else 0.0
 
+    el_rows = (
+        db.query(HtmlElement.visibility_status, func.count(HtmlElement.id))
+        .filter(HtmlElement.scan_id == scan_id)
+        .group_by(HtmlElement.visibility_status)
+        .all()
+    )
+    el_counts = {vis: cnt for vis, cnt in el_rows}
+    total_el = sum(el_counts.values())
+
+    snap_rows = (
+        db.query(PageSnapshot.status, func.count(PageSnapshot.id))
+        .filter(PageSnapshot.scan_id == scan_id)
+        .group_by(PageSnapshot.status)
+        .all()
+    )
+    snap_counts = {st: cnt for st, cnt in snap_rows}
+
     return ScanStats(
         total_subdomains=total_subs,
         accessible_subdomains=accessible_subs,
@@ -871,6 +1000,12 @@ def compute_scan_stats(db: Session, scan_id: str) -> ScanStats:
         total_words_extracted=int(agg[0] or 0),
         total_chars_extracted=int(agg[1] or 0),
         total_links_extracted=int(agg[2] or 0),
+        total_html_elements=total_el,
+        total_hidden_elements=el_counts.get("hidden", 0),
+        total_visible_elements=el_counts.get("visible", 0),
+        total_snapshots_captured=snap_counts.get("captured", 0),
+        total_snapshots_failed=snap_counts.get("failed", 0),
+        total_snapshots_pending=snap_counts.get("pending", 0) + snap_counts.get("capturing", 0),
         completion_percentage=pct,
     )
 

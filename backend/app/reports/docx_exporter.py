@@ -11,7 +11,7 @@ from docx.shared import Inches, Pt, RGBColor
 from sqlalchemy.orm import Session
 
 from app.models import Page
-from app.reports.pdf_exporter import query_export_dataset
+from app.reports.pdf_exporter import query_export_dataset, query_export_elements
 from app.services.scan_manager import compute_scan_stats
 
 XML_INVALID_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -62,9 +62,11 @@ def generate_docx_report(
     output_path: Path,
     subdomain_ids: Optional[List[int]] = None,
     page_ids: Optional[List[int]] = None,
+    tag_names: Optional[List[str]] = None,
 ) -> Path:
     scan, subdomains, pages = query_export_dataset(db, scan_id, subdomain_ids, page_ids)
     stats = compute_scan_stats(db, scan_id)
+    elements_by_page = query_export_elements(db, scan_id, pages, tag_names=tag_names)
 
     doc = Document()
     normal_style = doc.styles["Normal"]
@@ -230,30 +232,48 @@ def generate_docx_report(
                 mk_p = doc.add_paragraph(f"Meta Keywords: {_clean_doc_text(page.meta_keywords)}")
                 mk_p.runs[0].italic = True
 
-            doc.add_paragraph("Extracted Content:").runs[0].bold = True
+            doc.add_paragraph("Extracted Content (with HTML Tag Labels):").runs[0].bold = True
             sc = page.structured_content or {}
-            ordered_blocks = sc.get("ordered_blocks") or []
-
-            if ordered_blocks:
-                for block in ordered_blocks:
-                    b_type = str(block.get("type", "p")).lower()
-                    b_text = _clean_doc_text(block.get("text") or "")
-                    if not b_text.strip():
+            page_elements = elements_by_page.get(page.id, [])
+            if tag_names and page_elements:
+                for el in page_elements:
+                    el_txt = _clean_doc_text(el.text_content or "")
+                    if not el_txt.strip():
                         continue
-                    if b_type in ("h1", "h2", "h3", "h4", "h5", "h6"):
-                        hp = doc.add_paragraph()
-                        hr = hp.add_run(f"[{b_type.upper()}] {b_text}")
-                        hr.bold = True
-                        hr.font.color.rgb = RGBColor(15, 23, 42)
-                    elif b_type == "li":
-                        lp = doc.add_paragraph(style="List Bullet")
-                        lp.add_run(b_text)
-                    else:
-                        doc.add_paragraph(b_text)
-            elif page.raw_text:
-                for para in _clean_doc_text(page.raw_text).splitlines():
-                    if para.strip():
-                        doc.add_paragraph(para)
+                    ep = doc.add_paragraph()
+                    er = ep.add_run(f"[{el.tag_name.upper()}] ")
+                    er.bold = True
+                    er.font.color.rgb = RGBColor(30, 58, 138)
+                    ep.add_run(el_txt)
+            else:
+                ordered_blocks = sc.get("ordered_blocks") or []
+
+                if ordered_blocks:
+                    for block in ordered_blocks:
+                        b_type = str(block.get("type", "p")).lower()
+                        b_text = _clean_doc_text(block.get("text") or "")
+                        if not b_text.strip():
+                            continue
+                        if b_type in ("h1", "h2", "h3", "h4", "h5", "h6"):
+                            hp = doc.add_paragraph()
+                            hr = hp.add_run(f"[{b_type.upper()}] {b_text}")
+                            hr.bold = True
+                            hr.font.color.rgb = RGBColor(15, 23, 42)
+                        elif b_type == "li":
+                            lp = doc.add_paragraph(style="List Bullet")
+                            lr_tag = lp.add_run("[LI] ")
+                            lr_tag.bold = True
+                            lp.add_run(b_text)
+                        else:
+                            bp = doc.add_paragraph()
+                            br_tag = bp.add_run(f"[{b_type.upper()}] ")
+                            br_tag.bold = True
+                            br_tag.font.color.rgb = RGBColor(71, 85, 105)
+                            bp.add_run(b_text)
+                elif page.raw_text:
+                    for para in _clean_doc_text(page.raw_text).splitlines():
+                        if para.strip():
+                            doc.add_paragraph(para)
 
             nav_items = sc.get("nav_items") or []
             footer_items = sc.get("footer_items") or []

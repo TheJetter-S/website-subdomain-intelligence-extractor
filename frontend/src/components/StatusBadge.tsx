@@ -12,6 +12,7 @@ const STATUS_MAP: Record<string, string> = {
   skipped: 'bg-slate-500/15 text-slate-600 dark:text-slate-400 border-slate-500/30',
   pending: 'bg-slate-500/15 text-slate-600 dark:text-slate-400 border-slate-500/30',
   queued: 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 border-cyan-500/30',
+  capturing: 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 border-cyan-500/30',
   discovering: 'bg-cyan-500/15 text-cyan-600 dark:text-cyan-400 border-cyan-500/30',
   validating: 'bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 border-indigo-500/30',
   crawling: 'bg-blue-500/15 text-blue-600 dark:text-blue-400 border-blue-500/30',
@@ -22,7 +23,7 @@ export const StatusBadge: React.FC<{ status: string }> = ({ status }) => {
   const cls =
     STATUS_MAP[key] ||
     'bg-slate-500/15 text-slate-600 dark:text-slate-300 border-slate-500/30';
-  const active = ['discovering', 'validating', 'crawling', 'queued'].includes(key);
+  const active = ['discovering', 'validating', 'crawling', 'queued', 'capturing'].includes(key);
 
   return (
     <span

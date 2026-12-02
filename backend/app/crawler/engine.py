@@ -1,14 +1,13 @@
 import asyncio
-import re
-from dataclasses import dataclass
-from typing import Callable, Optional, Tuple
-from urllib.parse import urlparse
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Tuple
 import httpx
 from scrapy.http import HtmlResponse
 from app.config import get_settings
 from app.crawler.robots_sitemap import RobotsInfo, is_allowed_by_robots
-from app.extractor.engine import ContentExtractionEngine, ExtractedPageData
-from app.utils.url_utils import is_non_html_asset, normalize_url
+from app.extractor.engine import ContentExtractionEngine, ExtractedPageData, INTERNAL_PW_HIDDEN_ATTR
+from app.utils.security import async_validate_url_safety
+from app.utils.url_utils import is_non_html_asset
 
 JS_SHELL_MARKERS = (
     'id="root"',
@@ -20,6 +19,13 @@ JS_SHELL_MARKERS = (
     "__NUXT__",
     "ng-version",
     "data-reactroot",
+)
+
+DYNAMIC_INTERACTION_MARKERS = (
+    'aria-expanded="false"',
+    'role="tab"',
+    'loading="lazy"',
+    "data-src=",
 )
 
 CAPTCHA_MARKERS = (
@@ -45,7 +51,7 @@ class CrawlFetchOutcome:
 
 
 class PlaywrightRenderer:
-    """Manages an optional shared Playwright Chromium browser for JS-rendered pages."""
+    """Manages a controlled Playwright Chromium browser for JS, lazy-loaded, accordion/tab, and hidden DOM inspection."""
 
     def __init__(self, user_agent: str, timeout_seconds: int = 20):
         self.user_agent = user_agent
@@ -79,41 +85,118 @@ class PlaywrightRenderer:
             self._unavailable = True
             return False
 
-    async def render_page(self, url: str) -> Tuple[Optional[str], Optional[str], Optional[int], Optional[str]]:
-        """Return (html, final_url, status_code, error)."""
+    async def render_page(
+        self, url: str
+    ) -> Tuple[Optional[str], Optional[str], Optional[int], List[Dict[str, str]], Optional[str]]:
+        """Return (html, final_url, status_code, iframe_contents, error)."""
+        safe_ok, safe_err, _ = await async_validate_url_safety(url)
+        if not safe_ok:
+            return None, None, None, [], safe_err
+
         async with self._lock:
             ok = await self.start()
             if not ok or self._context is None:
-                return None, None, None, "Playwright browser unavailable"
+                return None, None, None, [], "Playwright browser unavailable"
 
         page = await self._context.new_page()
         try:
             resp = await page.goto(url, wait_until="domcontentloaded", timeout=self.timeout_ms)
             try:
-                await page.wait_for_load_state("networkidle", timeout=min(7000, self.timeout_ms))
+                await page.wait_for_load_state("networkidle", timeout=min(6000, self.timeout_ms))
             except Exception:
                 pass
 
-            # Trigger lazy-loaded content gently
+            # Validate final redirected URL against SSRF policy
+            final_check_ok, final_check_err, _ = await async_validate_url_safety(page.url)
+            if not final_check_ok:
+                return None, None, None, [], final_check_err
+
+            # 1. Progressive scroll for lazy-loaded and infinite-scroll content
             try:
                 await page.evaluate(
                     """async () => {
-                        window.scrollTo(0, document.body.scrollHeight / 2);
-                        await new Promise(r => setTimeout(r, 250));
-                        window.scrollTo(0, document.body.scrollHeight);
-                        await new Promise(r => setTimeout(r, 250));
+                        let prevH = 0;
+                        for (let step = 0; step < 4; step++) {
+                            const h = document.body ? document.body.scrollHeight : 0;
+                            window.scrollTo(0, Math.floor(h * ((step + 1) / 4)));
+                            await new Promise(r => setTimeout(r, 180));
+                            if (h === prevH && step >= 2) break;
+                            prevH = h;
+                        }
                         window.scrollTo(0, 0);
                     }"""
                 )
             except Exception:
                 pass
 
+            # 2. Safely expand non-destructive accordions / details / tabs to reveal lazy interactive content
+            try:
+                await page.evaluate(
+                    """async () => {
+                        const candidates = Array.from(document.querySelectorAll(
+                            'details:not([open]) > summary, button[aria-expanded="false"]:not([type="submit"]), [role="tab"][aria-selected="false"]'
+                        )).slice(0, 12);
+                        for (const el of candidates) {
+                            try {
+                                if (el.closest('form')) continue;
+                                el.click();
+                                await new Promise(r => setTimeout(r, 80));
+                            } catch (_) {}
+                        }
+                    }"""
+                )
+            except Exception:
+                pass
+
+            # 3. Tag CSS-computed hidden elements cleanly before reading DOM HTML
+            try:
+                await page.evaluate(
+                    f"""() => {{
+                        const all = document.querySelectorAll('body *');
+                        for (const el of all) {{
+                            try {{
+                                const st = window.getComputedStyle(el);
+                                if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') {{
+                                    el.setAttribute('{INTERNAL_PW_HIDDEN_ATTR}', 'true');
+                                }}
+                            }} catch (_) {{}}
+                        }}
+                    }}"""
+                )
+            except Exception:
+                pass
+
+            # 4. Extract accessible iframe text content safely
+            iframe_contents: List[Dict[str, str]] = []
+            try:
+                for frame in page.frames:
+                    if frame == page.main_frame:
+                        continue
+                    try:
+                        txt = await frame.evaluate(
+                            "() => (document.body ? document.body.innerText : '').trim()"
+                        )
+                        title = await frame.title()
+                        if txt or frame.url:
+                            iframe_contents.append(
+                                {
+                                    "src": frame.url or "",
+                                    "title": (title or "").strip(),
+                                    "text": (txt or "")[:20000],
+                                }
+                            )
+                    except Exception:
+                        if frame.url:
+                            iframe_contents.append({"src": frame.url, "title": "", "text": ""})
+            except Exception:
+                pass
+
             html = await page.content()
             final_url = page.url
             status_code = resp.status if resp else 200
-            return html, final_url, status_code, None
+            return html, final_url, status_code, iframe_contents, None
         except Exception as exc:
-            return None, None, None, f"Playwright error: {exc}"
+            return None, None, None, [], f"Playwright error: {exc}"
         finally:
             try:
                 await page.close()
@@ -137,7 +220,7 @@ class PlaywrightRenderer:
 
 
 class PageCrawler:
-    """Fetches a page via httpx (with Scrapy selector validation) and Playwright fallback for dynamic JS."""
+    """Fetches a page via httpx (with Scrapy validation & SSRF checks) and Playwright fallback for dynamic JS."""
 
     def __init__(
         self,
@@ -147,6 +230,7 @@ class PageCrawler:
         timeout_seconds: int = 20,
         use_playwright: bool = True,
     ):
+        self.settings = get_settings()
         self.extractor = extractor
         self.renderer = renderer
         self.user_agent = user_agent
@@ -154,12 +238,14 @@ class PageCrawler:
         self.use_playwright = use_playwright
 
     def _looks_like_js_app(self, html: str, extracted: ExtractedPageData) -> bool:
-        if extracted.word_count >= 120:
-            return False
+        if extracted.word_count < 120:
+            lower = html.lower()
+            if any(marker.lower() in lower for marker in JS_SHELL_MARKERS) and extracted.word_count < 80:
+                return True
+            if "<script" in lower and extracted.word_count < 25:
+                return True
         lower = html.lower()
-        if any(marker.lower() in lower for marker in JS_SHELL_MARKERS) and extracted.word_count < 80:
-            return True
-        if "<script" in lower and extracted.word_count < 25:
+        if any(m in lower for m in DYNAMIC_INTERACTION_MARKERS):
             return True
         return False
 
@@ -183,6 +269,11 @@ class PageCrawler:
     ) -> CrawlFetchOutcome:
         outcome = CrawlFetchOutcome(url=url)
 
+        safe_ok, safe_err, _ = await async_validate_url_safety(url)
+        if not safe_ok:
+            outcome.skipped_reason = safe_err or "Blocked by SSRF policy"
+            return outcome
+
         if is_non_html_asset(url):
             outcome.skipped_reason = "Non-HTML asset"
             return outcome
@@ -196,6 +287,7 @@ class PageCrawler:
         final_url: Optional[str] = None
         status_code: Optional[int] = None
         content_type: Optional[str] = None
+        iframe_contents: List[Dict[str, str]] = []
 
         for attempt in range(max_retries + 1):
             try:
@@ -203,6 +295,12 @@ class PageCrawler:
                 status_code = resp.status_code
                 final_url = str(resp.url)
                 content_type = resp.headers.get("content-type", "")
+
+                # Redirect destination SSRF validation
+                redir_ok, redir_err, _ = await async_validate_url_safety(final_url)
+                if not redir_ok:
+                    outcome.skipped_reason = redir_err or "Redirect destination blocked by SSRF policy"
+                    return outcome
 
                 if status_code >= 500 and attempt < max_retries:
                     await asyncio.sleep(1.0 * (attempt + 1))
@@ -215,6 +313,12 @@ class PageCrawler:
                     outcome.skipped_reason = f"Non-HTML content-type: {content_type.split(';')[0]}"
                     return outcome
 
+                if len(resp.content) > self.settings.max_page_bytes:
+                    outcome.http_status_code = status_code
+                    outcome.final_url = final_url
+                    outcome.skipped_reason = f"Page exceeds max size limit ({len(resp.content)} bytes)"
+                    return outcome
+
                 html = resp.text
                 break
             except Exception as exc:
@@ -223,14 +327,14 @@ class PageCrawler:
                     await asyncio.sleep(1.0 * (attempt + 1))
 
         if html is None:
-            # Try Playwright directly if httpx timed out or errored and Playwright is enabled
             if self.use_playwright and self.renderer is not None:
-                pw_html, pw_final, pw_status, pw_err = await self.renderer.render_page(url)
+                pw_html, pw_final, pw_status, pw_iframes, pw_err = await self.renderer.render_page(url)
                 if pw_html is not None:
                     html = pw_html
                     final_url = pw_final or url
                     status_code = pw_status
                     content_type = "text/html"
+                    iframe_contents = pw_iframes
                     outcome.render_method = "playwright"
                 else:
                     outcome.error_message = f"{last_err or 'Request failed'} | {pw_err}"
@@ -246,24 +350,33 @@ class PageCrawler:
             outcome.skipped_reason = gate_reason
             return outcome
 
-        # Use Scrapy HtmlResponse for canonical/charset-aware URL verification & extraction support
         try:
             scrapy_resp = HtmlResponse(url=final_url or url, body=html.encode("utf-8", errors="ignore"))
             _ = scrapy_resp.css("title::text").get()
         except Exception:
             pass
 
-        extracted = self.extractor.extract(html, final_url or url, root_domain)
+        extracted = self.extractor.extract(
+            html, final_url or url, root_domain, iframe_contents=iframe_contents
+        )
 
-        # Render with Playwright if dynamic JS rendering yields richer content
+        # Render with Playwright when page appears JS-rendered or contains dynamic/lazy/tab controls
         if self.use_playwright and self.renderer is not None and outcome.render_method != "playwright":
             if self._looks_like_js_app(html, extracted):
-                pw_html, pw_final, pw_status, _ = await self.renderer.render_page(final_url or url)
+                pw_html, pw_final, pw_status, pw_iframes, _ = await self.renderer.render_page(final_url or url)
                 if pw_html:
                     pw_gate = self._is_access_gate(pw_html, pw_status)
                     if not pw_gate:
-                        pw_extracted = self.extractor.extract(pw_html, pw_final or final_url or url, root_domain)
-                        if pw_extracted.word_count >= extracted.word_count:
+                        pw_extracted = self.extractor.extract(
+                            pw_html,
+                            pw_final or final_url or url,
+                            root_domain,
+                            iframe_contents=pw_iframes,
+                        )
+                        if (
+                            pw_extracted.word_count >= extracted.word_count
+                            or len(pw_extracted.html_elements) > len(extracted.html_elements)
+                        ):
                             extracted = pw_extracted
                             final_url = pw_final or final_url
                             status_code = pw_status or status_code

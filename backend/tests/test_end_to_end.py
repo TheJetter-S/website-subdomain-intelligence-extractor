@@ -13,6 +13,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.config import get_settings  # noqa: E402
 from app.extractor.engine import ContentExtractionEngine  # noqa: E402
 from app.main import app  # noqa: E402
 from app.utils.url_utils import extract_root_domain, normalize_url  # noqa: E402
@@ -214,7 +215,10 @@ def test_url_utils_and_extraction():
     assert ext.structured_content["image_alts"][0]["alt"] == "Diagram alt text"
 
 
-def test_full_scan_and_reports_end_to_end(tmp_path):
+def test_full_scan_and_reports_end_to_end(tmp_path, monkeypatch):
+    settings = get_settings()
+    monkeypatch.setattr(settings, "allow_private_network_scans", True)
+
     server = ThreadingHTTPServer(("127.0.0.1", 0), _make_site_handler())
     port = server.server_address[1]
     t = threading.Thread(target=server.serve_forever, daemon=True)
@@ -243,6 +247,7 @@ def test_full_scan_and_reports_end_to_end(tmp_path):
                         "enable_search_discovery": False,
                         "enable_api_sources": False,
                         "enable_cli_tools": False,
+                        "capture_snapshots": False,
                     },
                 },
             )
@@ -316,13 +321,15 @@ def test_full_scan_and_reports_end_to_end(tmp_path):
             exported_json = json.loads(json_resp.text)
             assert len(exported_json["pages"]) == len(crawled_pages)
 
-            # Verify CSV export
+            # Verify CSV export (element-level rows; verify crawled pages are represented)
             csv_resp = client.get(f"/api/scans/{scan_id}/export/csv")
             assert csv_resp.status_code == 200
             csv_file = tmp_path / "inventory.csv"
             csv_file.write_bytes(csv_resp.content)
             df = pd.read_csv(csv_file)
-            assert len(df) == len(crawled_pages)
+            assert len(df) >= len(crawled_pages)
+            assert set(["element_id", "tag_name", "xpath", "page_url", "subdomain"]).issubset(df.columns)
+            assert df["page_url"].nunique() == len(crawled_pages)
 
             # Verify scoped export (selected 2 pages)
             two_ids = f"{crawled_pages[0]['id']},{crawled_pages[1]['id']}"
@@ -349,9 +356,12 @@ def test_full_scan_and_reports_end_to_end(tmp_path):
         server.shutdown()
 
 
-def test_validation_classifications():
+def test_validation_classifications(monkeypatch):
     import asyncio
     from app.validation.engine import SubdomainValidationEngine
+
+    settings = get_settings()
+    monkeypatch.setattr(settings, "allow_private_network_scans", True)
 
     validator = SubdomainValidationEngine(timeout_seconds=3)
     unresolved = asyncio.run(validator.validate("nonexistent-host-99887766.invalid"))

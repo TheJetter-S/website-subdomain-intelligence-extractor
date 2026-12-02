@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  BarChart3,
+  Camera,
+  Code2,
   Download,
   FileSearch,
   FileText,
@@ -13,6 +16,7 @@ import {
   Radar,
   RefreshCw,
   RotateCcw,
+  Search,
   SlidersHorizontal,
   Square,
   Sun,
@@ -20,11 +24,15 @@ import {
 } from 'lucide-react';
 import { api } from './api';
 import { ContentViewer } from './components/ContentViewer';
+import { ElementExplorer } from './components/ElementExplorer';
 import { ExportCenter } from './components/ExportCenter';
+import { GlobalSearch } from './components/GlobalSearch';
+import { HtmlIntelligence } from './components/HtmlIntelligence';
 import { OverviewDashboard } from './components/OverviewDashboard';
 import { PageExplorer } from './components/PageExplorer';
 import { StatusBadge } from './components/StatusBadge';
 import { SubdomainExplorer } from './components/SubdomainExplorer';
+import { VisualSnapshots } from './components/VisualSnapshots';
 import type {
   IntegrationStatus,
   PageDetail,
@@ -36,7 +44,16 @@ import type {
   Subdomain,
 } from './types';
 
-type TabKey = 'overview' | 'subdomains' | 'pages' | 'viewer' | 'export';
+type TabKey =
+  | 'overview'
+  | 'html_intel'
+  | 'snapshots'
+  | 'subdomains'
+  | 'pages'
+  | 'elements'
+  | 'search'
+  | 'viewer'
+  | 'export';
 
 const DEFAULT_CONFIG: ScanConfig = {
   max_depth: 3,
@@ -52,6 +69,12 @@ const DEFAULT_CONFIG: ScanConfig = {
   enable_search_discovery: true,
   enable_api_sources: true,
   enable_cli_tools: true,
+  capture_snapshots: true,
+  snapshot_viewports: ['desktop'],
+  snapshot_image_format: 'png',
+  snapshot_quality: 92,
+  snapshot_optimize_png: true,
+  snapshot_concurrency: 2,
 };
 
 const ACTIVE_STATUSES = new Set(['queued', 'discovering', 'validating', 'crawling']);
@@ -96,6 +119,12 @@ export default function App() {
   const [selectedPageDetail, setSelectedPageDetail] = useState<PageDetail | null>(null);
   const [loadingPageDetail, setLoadingPageDetail] = useState(false);
   const [logs, setLogs] = useState<ScanLog[]>([]);
+  const [elementFilterTag, setElementFilterTag] = useState<string>('all');
+  const [elementFilterSubId, setElementFilterSubId] = useState<number | null>(null);
+  const [elementFilterPageId, setElementFilterPageId] = useState<number | null>(null);
+  const [adminToken, setAdminToken] = useState<string>(
+    () => localStorage.getItem('webintel_admin_token') || ''
+  );
 
   const sseRef = useRef<EventSource | null>(null);
 
@@ -166,6 +195,19 @@ export default function App() {
     }
   }, [pageSubdomainFilter, pageStatusFilter, pageSearch, pageSortBy, pageSortDir, pageNum]);
 
+  const refreshActiveScan = useCallback(async () => {
+    if (!activeScanId) return;
+    try {
+      const updated = await api.getScan(activeScanId);
+      setActiveScan(updated);
+      setScans((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+      refreshSubdomainsAndLogs(activeScanId);
+      refreshPages(activeScanId);
+    } catch {
+      // ignore transient error
+    }
+  }, [activeScanId, refreshSubdomainsAndLogs, refreshPages]);
+
   useEffect(() => {
     if (!activeScanId) return;
     api.getScan(activeScanId).then(setActiveScan).catch(() => {});
@@ -173,46 +215,87 @@ export default function App() {
     refreshPages(activeScanId);
   }, [activeScanId, refreshSubdomainsAndLogs, refreshPages]);
 
-  // SSE live updates while active
+  // SSE live updates while active (with automatic polling fallback on disconnect / ECONNRESET)
   useEffect(() => {
     if (sseRef.current) {
       sseRef.current.close();
       sseRef.current = null;
     }
-    if (!activeScanId || !activeScan || !ACTIVE_STATUSES.has(activeScan.status)) {
+    const snapBusy =
+      activeScan?.snapshot_status === 'capturing' || activeScan?.snapshot_status === 'queued';
+    if (!activeScanId || !activeScan || (!ACTIVE_STATUSES.has(activeScan.status) && !snapBusy)) {
       return;
     }
 
-    const es = new EventSource(`/api/scans/${activeScanId}/events`);
-    sseRef.current = es;
+    let cancelled = false;
+    let pollTimer: number | null = null;
+    let retryTimer: number | null = null;
 
-    es.addEventListener('progress', (ev) => {
-      try {
-        const parsed = JSON.parse((ev as MessageEvent).data);
-        if (parsed.scan) {
-          setActiveScan(parsed.scan);
-          setScans((prev) =>
-            prev.map((s) => (s.id === parsed.scan.id ? parsed.scan : s))
-          );
+    const startPollingFallback = () => {
+      if (pollTimer !== null || cancelled) return;
+      pollTimer = window.setInterval(async () => {
+        if (cancelled) return;
+        try {
+          const updated = await api.getScan(activeScanId);
+          setActiveScan(updated);
+          setScans((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
+          refreshSubdomainsAndLogs(activeScanId);
+          refreshPages(activeScanId);
+        } catch {
+          // keep polling until backend recovers or effect unmounts
         }
-        if (parsed.logs) {
-          setLogs(parsed.logs);
-        }
-        refreshSubdomainsAndLogs(activeScanId);
-        refreshPages(activeScanId);
-      } catch {
-        // ignore parse error
-      }
-    });
-
-    es.onerror = () => {
-      es.close();
+      }, 2500);
     };
+
+    const connectSse = () => {
+      if (cancelled) return;
+      const es = new EventSource(`/api/scans/${activeScanId}/events`);
+      sseRef.current = es;
+
+      es.addEventListener('progress', (ev) => {
+        try {
+          const parsed = JSON.parse((ev as MessageEvent).data);
+          if (parsed.scan) {
+            setActiveScan(parsed.scan);
+            setScans((prev) =>
+              prev.map((s) => (s.id === parsed.scan.id ? parsed.scan : s))
+            );
+          }
+          if (parsed.logs) {
+            setLogs(parsed.logs);
+          }
+          refreshSubdomainsAndLogs(activeScanId);
+          refreshPages(activeScanId);
+        } catch {
+          // ignore parse error
+        }
+      });
+
+      es.onerror = () => {
+        es.close();
+        if (sseRef.current === es) sseRef.current = null;
+        startPollingFallback();
+        if (!cancelled && retryTimer === null) {
+          retryTimer = window.setTimeout(() => {
+            retryTimer = null;
+            connectSse();
+          }, 4000);
+        }
+      };
+    };
+
+    connectSse();
 
     return () => {
-      es.close();
+      cancelled = true;
+      if (pollTimer !== null) window.clearInterval(pollTimer);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      if (sseRef.current) {
+        sseRef.current.close();
+        sseRef.current = null;
+      }
     };
-  }, [activeScanId, activeScan?.status, refreshSubdomainsAndLogs, refreshPages]);
+  }, [activeScanId, activeScan?.status, activeScan?.snapshot_status, refreshSubdomainsAndLogs, refreshPages]);
 
   const handleStartScan = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -258,16 +341,20 @@ export default function App() {
     }
   };
 
-  const handleOpenPage = async (page: PageSummary) => {
+  const handleOpenPageById = async (pageId: number) => {
     if (!activeScanId) return;
     setActiveTab('viewer');
     setLoadingPageDetail(true);
     try {
-      const detail = await api.getPageDetail(activeScanId, page.id);
+      const detail = await api.getPageDetail(activeScanId, pageId);
       setSelectedPageDetail(detail);
     } finally {
       setLoadingPageDetail(false);
     }
+  };
+
+  const handleOpenPage = async (page: PageSummary) => {
+    await handleOpenPageById(page.id);
   };
 
   const handleControlAction = async (
@@ -467,6 +554,88 @@ export default function App() {
                     </label>
                   ))}
                 </div>
+
+                <div className="mt-3 space-y-2 border-t border-slate-200 pt-3 text-xs dark:border-slate-800">
+                  <div className="flex items-center justify-between">
+                    <label className="flex cursor-pointer items-center gap-2 font-medium">
+                      <input
+                        type="checkbox"
+                        checked={config.capture_snapshots}
+                        onChange={(e) =>
+                          setConfig({ ...config, capture_snapshots: e.target.checked })
+                        }
+                        className="rounded border-slate-300 dark:border-slate-700"
+                      />
+                      <span>Capture Full-Page Visual Snapshots</span>
+                    </label>
+                    <select
+                      value={config.snapshot_image_format}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          snapshot_image_format: e.target.value as 'png' | 'jpeg',
+                        })
+                      }
+                      className="rounded border border-slate-300 bg-transparent px-2 py-1 font-mono text-[11px] dark:border-slate-700"
+                    >
+                      <option value="png">PNG</option>
+                      <option value="jpeg">JPEG</option>
+                    </select>
+                  </div>
+                  {config.capture_snapshots && (
+                    <div className="flex flex-wrap gap-2">
+                      {(
+                        [
+                          ['desktop', 'Desktop 1920×1080'],
+                          ['laptop', 'Laptop 1366×768'],
+                          ['tablet', 'Tablet 768×1024'],
+                          ['mobile', 'Mobile 390×844'],
+                        ] as const
+                      ).map(([vp, lbl]) => {
+                        const checked = config.snapshot_viewports.includes(vp);
+                        return (
+                          <label key={vp} className="flex cursor-pointer items-center gap-1.5 text-[11px]">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {
+                                const next = checked
+                                  ? config.snapshot_viewports.filter((x) => x !== vp)
+                                  : [...config.snapshot_viewports, vp];
+                                setConfig({
+                                  ...config,
+                                  snapshot_viewports: next.length > 0 ? next : ['desktop'],
+                                });
+                              }}
+                              className="rounded border-slate-300 dark:border-slate-700"
+                            />
+                            <span>{lbl}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {integrations?.auth_required && (
+                  <div className="mt-3 border-t border-slate-200 pt-3 text-xs dark:border-slate-800">
+                    <label className="block space-y-1">
+                      <span className="text-slate-500 dark:text-slate-400">
+                        Admin API Token (required for scan management)
+                      </span>
+                      <input
+                        type="password"
+                        value={adminToken}
+                        onChange={(e) => {
+                          setAdminToken(e.target.value);
+                          localStorage.setItem('webintel_admin_token', e.target.value);
+                        }}
+                        placeholder="Enter WEBINTEL_ADMIN_TOKEN..."
+                        className="w-full rounded border border-slate-300 bg-transparent px-2.5 py-1.5 font-mono dark:border-slate-700"
+                      />
+                    </label>
+                  </div>
+                )}
               </div>
             )}
           </form>
@@ -483,6 +652,11 @@ export default function App() {
                 >
                   Playwright {integrations.playwright_available ? 'Ready' : 'Off'}
                 </span>
+                {integrations.ssrf_protection_enabled && (
+                  <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-emerald-500">
+                    SSRF Guard
+                  </span>
+                )}
                 {integrations.securitytrails_configured && (
                   <span className="rounded-full bg-cyan-500/10 px-2 py-0.5 text-cyan-500">
                     SecurityTrails
@@ -526,8 +700,12 @@ export default function App() {
             {(
               [
                 ['overview', 'Overview Dashboard', LayoutDashboard],
+                ['html_intel', `HTML Intelligence (${(activeScan?.stats.total_html_elements ?? 0).toLocaleString()})`, BarChart3],
+                ['snapshots', `Visual Snapshots (${activeScan?.stats.total_snapshots_captured ?? 0})`, Camera],
                 ['subdomains', `Subdomain Explorer (${subdomains.length})`, Globe],
                 ['pages', `Page Explorer (${activeScan?.stats.total_pages_discovered ?? 0})`, FileText],
+                ['elements', 'Element Explorer', Code2],
+                ['search', 'Global Search', Search],
                 ['viewer', 'Content Viewer', FileSearch],
                 ['export', 'Export & Reports', Download],
               ] as const
@@ -716,6 +894,54 @@ export default function App() {
                 />
               )}
 
+              {activeTab === 'html_intel' && (
+                <HtmlIntelligence
+                  scanId={activeScan.id}
+                  subdomains={subdomains}
+                  onSelectTagInExplorer={(tag, subId) => {
+                    setElementFilterTag(tag);
+                    setElementFilterSubId(subId);
+                    setElementFilterPageId(null);
+                    setActiveTab('elements');
+                  }}
+                />
+              )}
+
+              {activeTab === 'snapshots' && (
+                <VisualSnapshots
+                  scan={activeScan}
+                  allScans={scans}
+                  subdomains={subdomains}
+                  onOpenPageInViewer={handleOpenPageById}
+                  onRefreshScan={refreshActiveScan}
+                />
+              )}
+
+              {activeTab === 'elements' && (
+                <ElementExplorer
+                  scanId={activeScan.id}
+                  subdomains={subdomains}
+                  initialTag={elementFilterTag}
+                  initialSubdomainId={elementFilterSubId}
+                  initialPageId={elementFilterPageId}
+                  onOpenPageInViewer={handleOpenPageById}
+                />
+              )}
+
+              {activeTab === 'search' && (
+                <GlobalSearch
+                  scanId={activeScan.id}
+                  subdomains={subdomains}
+                  onOpenInViewer={handleOpenPageById}
+                  onInspectInElements={(tag, pgId) => {
+                    setElementFilterTag(tag);
+                    setElementFilterSubId(null);
+                    setElementFilterPageId(pgId);
+                    setActiveTab('elements');
+                  }}
+                />
+              )}
+
               {activeTab === 'subdomains' && (
                 <SubdomainExplorer
                   subdomains={subdomains}
@@ -784,6 +1010,13 @@ export default function App() {
                   page={selectedPageDetail}
                   loading={loadingPageDetail}
                   onBack={() => setActiveTab('pages')}
+                  onInspectPageElements={(pgId) => {
+                    setElementFilterTag('all');
+                    setElementFilterSubId(null);
+                    setElementFilterPageId(pgId);
+                    setActiveTab('elements');
+                  }}
+                  onOpenSnapshots={() => setActiveTab('snapshots')}
                 />
               )}
 

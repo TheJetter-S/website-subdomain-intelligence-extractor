@@ -1,15 +1,18 @@
 import React, { useMemo, useState } from 'react';
 import {
   ArrowLeft,
+  Camera,
   Check,
   Code2,
   Copy,
+  Download,
   ExternalLink,
   FileText,
   Layers,
   Link2,
   Search,
 } from 'lucide-react';
+import { api } from '../api';
 import type { PageDetail } from '../types';
 import { StatusBadge } from './StatusBadge';
 
@@ -17,6 +20,8 @@ interface Props {
   page: PageDetail | null;
   loading: boolean;
   onBack: () => void;
+  onInspectPageElements?: (pageId: number) => void;
+  onOpenSnapshots?: () => void;
 }
 
 function highlightText(text: string, query: string): React.ReactNode {
@@ -35,7 +40,13 @@ function highlightText(text: string, query: string): React.ReactNode {
   );
 }
 
-export const ContentViewer: React.FC<Props> = ({ page, loading, onBack }) => {
+export const ContentViewer: React.FC<Props> = ({
+  page,
+  loading,
+  onBack,
+  onInspectPageElements,
+  onOpenSnapshots,
+}) => {
   const [viewMode, setViewMode] = useState<'structured' | 'raw'>('structured');
   const [structuredTab, setStructuredTab] = useState<
     'flow' | 'elements' | 'metadata' | 'links'
@@ -105,6 +116,31 @@ export const ContentViewer: React.FC<Props> = ({ page, loading, onBack }) => {
             <span className="rounded bg-cyan-500/10 px-2 py-0.5 font-mono text-xs text-cyan-600 dark:text-cyan-400">
               {page.render_method}
             </span>
+            {onInspectPageElements && (
+              <button
+                type="button"
+                onClick={() => onInspectPageElements(page.id)}
+                className="inline-flex items-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-500/10 px-2 py-1 text-xs font-medium text-cyan-600 hover:bg-cyan-500/20 dark:text-cyan-400"
+              >
+                <Code2 className="h-3.5 w-3.5" /> Inspect DOM ({page.html_elements_count})
+              </button>
+            )}
+            {onOpenSnapshots && (
+              <button
+                type="button"
+                onClick={onOpenSnapshots}
+                className="inline-flex items-center gap-1 rounded-md border border-indigo-500/40 bg-indigo-500/10 px-2 py-1 text-xs font-medium text-indigo-600 hover:bg-indigo-500/20 dark:text-indigo-400"
+              >
+                <Camera className="h-3.5 w-3.5" /> Visual Snapshots
+              </button>
+            )}
+            <a
+              href={api.getPageHtmlUrl(page.scan_id, page.id)}
+              download={`page_${page.id}_snapshot.html`}
+              className="inline-flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-xs font-medium text-slate-600 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+            >
+              <Download className="h-3.5 w-3.5" /> Raw HTML
+            </a>
           </div>
           <h2 className="text-lg font-semibold text-slate-900 dark:text-white">
             {page.title || 'Untitled Page'}

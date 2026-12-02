@@ -19,3 +19,4 @@ backend/data/
 *.db-shm
 *.db-wal
 backend/exports/
+backend/WebIntel_Snapshots/
